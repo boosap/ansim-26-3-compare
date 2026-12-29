@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+<meta http-equiv="Pragma" content="no-cache" />
+<meta name="robots" content="noindex, nofollow" />
+<meta name="referrer" content="no-referrer" />
+<title>비공개 페이지</title>
+<style id="lock-style">
+:root{--lk-bg:#f4f6f9;--lk-card:#ffffff;--lk-fg:#111827;--lk-sub:#5b6474;--lk-border:#d7dee8;--lk-accent:#1d4ed8;--lk-accent-fg:#ffffff;--lk-err:#b91c1c;--lk-input:#f9fafb}
+@media (prefers-color-scheme:dark){
+  :root{--lk-bg:#0f172a;--lk-card:#182235;--lk-fg:#f8fafc;--lk-sub:#94a3b8;--lk-border:#2a3952;--lk-accent:#3b82f6;--lk-accent-fg:#0f172a;--lk-err:#fca5a5;--lk-input:#0f172a}
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;min-height:100dvh;background:var(--lk-bg);color:var(--lk-fg);font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Malgun Gothic",system-ui,sans-serif}
+#lock-screen{min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px 16px}
+.lk-card{width:100%;max-width:400px;background:var(--lk-card);border:1px solid var(--lk-border);border-radius:16px;padding:28px 24px;box-shadow:0 10px 30px rgba(15,23,42,.08)}
+.lk-card h1{margin:0 0 8px;font-size:20px;font-weight:800;letter-spacing:-.02em}
+.lk-desc{margin:0 0 20px;font-size:14px;line-height:1.55;color:var(--lk-sub)}
+#lock-form{display:flex;flex-direction:column;gap:10px}
+#lock-form[hidden]{display:none}
+#key-input{width:100%;min-height:46px;padding:10px 12px;border:1px solid var(--lk-border);border-radius:10px;background:var(--lk-input);color:var(--lk-fg);font:inherit;font-size:16px}
+#key-input:focus-visible{outline:2px solid var(--lk-accent);outline-offset:1px}
+#lock-submit{min-height:46px;border:0;border-radius:10px;background:var(--lk-accent);color:var(--lk-accent-fg);font:inherit;font-size:15px;font-weight:700;cursor:pointer}
+#lock-submit:disabled{opacity:.6;cursor:default}
+#lock-msg{margin:12px 0 0;min-height:20px;font-size:13px;line-height:1.5;color:var(--lk-sub)}
+#lock-msg.err{color:var(--lk-err)}
+</style>
+</head>
+<body>
+<main id="lock-screen" role="main">
+  <section class="lk-card" aria-labelledby="lock-title">
+    <h1 id="lock-title">비공개 페이지</h1>
+    <p class="lk-desc">비밀 링크로 접속해야 내용을 볼 수 있습니다.</p>
+    <form id="lock-form" novalidate>
+      <input id="key-input" type="password" autocomplete="off" spellcheck="false" placeholder="비밀 링크 또는 키 붙여넣기" aria-label="비밀 링크 또는 키" />
+      <button id="lock-submit" type="submit">열기</button>
+    </form>
+    <p id="lock-msg" role="status" aria-live="polite"></p>
+  </section>
+</main>
+<script>
+(function () {
+  'use strict';
+  var ENC_URL = './app.enc?v=6ee1e59a23';
+  var STORE_KEY = 'ansim26_3_enc_key';
+  var form = document.getElementById('lock-form');
+  var input = document.getElementById('key-input');
+  var submitBtn = document.getElementById('lock-submit');
+  var msg = document.getElementById('lock-msg');
+  var cachedEnc = null;
+  var booted = false;
+  var unlocking = false;
+
+  function setMsg(text, isErr) {
+    msg.textContent = text || '';
+    msg.className = isErr ? 'err' : '';
+  }
+
+  function showForm(text, isErr) {
+    form.hidden = false;
+    submitBtn.disabled = false;
+    setMsg(text, isErr);
+  }
+
+  function parseHashParams(hashStr) {
+    var raw = String(hashStr || '').replace(/^#/, '');
+    if (!raw) return { k: '', id: '' };
+    try {
+      var params = new URLSearchParams(raw);
+      if (params.has('k')) return { k: (params.get('k') || '').trim(), id: (params.get('id') || '').trim() };
+      if (params.has('id')) return { k: '', id: (params.get('id') || '').trim() };
+    } catch (_) {}
+    try { return { k: '', id: decodeURIComponent(raw).trim() }; } catch (_) { return { k: '', id: '' }; }
+  }
+
+  function extractFromInput(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return { k: '', id: '' };
+    var hashIdx = s.indexOf('#');
+    if (hashIdx >= 0) return parseHashParams(s.slice(hashIdx));
+    if (s.indexOf('k=') === 0) return parseHashParams('#' + s);
+    return { k: s, id: '' };
+  }
+
+  function b64urlToBytes(str) {
+    var norm = String(str || '').trim().replace(/-/g, '+').replace(/_/g, '/');
+    while (norm.length % 4) norm += '=';
+    var bin = atob(norm);
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    if (out.length !== 32) throw new Error('KEY_LEN');
+    return out;
+  }
+
+  function fetchEnc() {
+    if (cachedEnc) return Promise.resolve(cachedEnc);
+    return fetch(ENC_URL, { cache: 'no-store' }).then(function (res) {
+      if (!res.ok) throw new Error('FETCH_' + res.status);
+      return res.arrayBuffer();
+    }).then(function (buf) {
+      cachedEnc = buf;
+      return buf;
+    });
+  }
+
+  function loadExternalScript(src, timeoutMs) {
+    return new Promise(function (resolve) {
+      var done = false;
+      var finish = function () {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve();
+      };
+      var timer = setTimeout(finish, timeoutMs);
+      var s = document.createElement('script');
+      s.src = src;
+      s.onload = finish;
+      s.onerror = finish;
+      document.head.appendChild(s);
+    });
+  }
+
+  function runInlineScript(code) {
+    var s = document.createElement('script');
+    s.textContent = code;
+    document.body.appendChild(s);
+  }
+
+  async function unlock(rawKey, targetId, fromStored) {
+    if (booted || unlocking) return;
+    if (!window.crypto || !crypto.subtle || typeof DecompressionStream !== 'function') {
+      showForm('보안 연결(HTTPS)의 최신 브라우저에서 열어 주세요.', true);
+      return;
+    }
+    var key = String(rawKey || '').trim();
+    if (!key) {
+      showForm('비밀 링크 또는 키를 입력해 주세요.', true);
+      return;
+    }
+    unlocking = true;
+    submitBtn.disabled = true;
+    setMsg('불러오는 중...', false);
+
+    var payload;
+    try {
+      var keyBytes = b64urlToBytes(key);
+      var cryptoKey = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['decrypt']);
+      var encBuf = await fetchEnc();
+      var bytes = new Uint8Array(encBuf);
+      if (bytes.length < 29) throw new Error('BAD_ENC');
+      var iv = bytes.slice(0, 12);
+      var ctWithTag = bytes.slice(12);
+      var plainGz = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv }, cryptoKey, ctWithTag);
+      var jsonText = await new Response(
+        new Blob([plainGz]).stream().pipeThrough(new DecompressionStream('gzip'))
+      ).text();
+      payload = JSON.parse(jsonText);
+    } catch (err) {
+      unlocking = false;
+      if (fromStored) {
+        try { sessionStorage.removeItem(STORE_KEY); } catch (_) {}
+      }
+      if (err && String(err.message || '').indexOf('FETCH_') === 0) {
+        showForm('암호화된 데이터를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.', true);
+      } else {
+        showForm('링크 또는 키가 올바르지 않습니다.', true);
+      }
+      return;
+    }
+
+    booted = true;
+    window.__ANSIM_KEY = key;
+    try { sessionStorage.setItem(STORE_KEY, key); } catch (_) {}
+
+    var nextHash = '#k=' + encodeURIComponent(key) + (targetId ? '&id=' + encodeURIComponent(targetId) : '');
+    if (location.hash !== nextHash) {
+      try { history.replaceState(history.state, '', location.pathname + location.search + nextHash); } catch (_) {}
+    }
+
+    var lockStyle = document.getElementById('lock-style');
+    if (lockStyle) lockStyle.remove();
+    document.title = payload.title;
+
+    if (payload.fontCssUrl) {
+      var fontLink = document.createElement('link');
+      fontLink.rel = 'stylesheet';
+      fontLink.href = payload.fontCssUrl;
+      document.head.appendChild(fontLink);
+    }
+    var appStyle = document.createElement('style');
+    appStyle.id = 'app-style';
+    appStyle.textContent = payload.headCss;
+    document.head.appendChild(appStyle);
+
+    document.body.innerHTML = payload.bodyHtml;
+    var dataEl = document.createElement('script');
+    dataEl.id = 'gz-data';
+    dataEl.type = 'application/json';
+    dataEl.textContent = payload.gzData;
+    document.body.appendChild(dataEl);
+
+    if (payload.kakaoSdkUrl) {
+      await loadExternalScript(payload.kakaoSdkUrl, 6000);
+    }
+    runInlineScript(payload.mainJs);
+    runInlineScript(payload.budgetJs);
+    runInlineScript(payload.shortlistJs);
+  }
+
+  form.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var parsed = extractFromInput(input.value);
+    if (!parsed.k) {
+      showForm('비밀 링크 또는 키를 입력해 주세요.', true);
+      return;
+    }
+    var hashParsed = parseHashParams(location.hash);
+    unlock(parsed.k, parsed.id || hashParsed.id, false);
+  });
+
+  window.addEventListener('hashchange', function () {
+    if (booted) return;
+    var next = parseHashParams(location.hash);
+    if (next.k) {
+      form.hidden = true;
+      unlock(next.k, next.id, false);
+    }
+  });
+
+  var initial = parseHashParams(location.hash);
+  var storedKey = '';
+  try { storedKey = sessionStorage.getItem(STORE_KEY) || ''; } catch (_) {}
+  if (initial.k) {
+    form.hidden = true;
+    unlock(initial.k, initial.id, false);
+  } else if (storedKey) {
+    form.hidden = true;
+    unlock(storedKey, initial.id, true);
+  }
+})();
+</script>
+</body>
+</html>
